@@ -1,0 +1,76 @@
+#!/bin/bash
+# ABOUTME: Queries xAI Grok API with a prompt
+# ABOUTME: Returns the model's response to stdout
+
+set -euo pipefail
+
+# Source shared libraries
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/../lib/retry.sh"
+source "$SCRIPT_DIR/../lib/keys.sh"
+source "$SCRIPT_DIR/../lib/tokens.sh"
+source "$SCRIPT_DIR/../lib/verbosity.sh"
+
+verbosity_prefix VERBOSITY_PREFIX "${COUNCIL_VERBOSITY:-standard}"
+
+# Debug mode
+DEBUG="${COUNCIL_DEBUG:-}"
+
+PROMPT="${1:-}"
+
+if [[ -z "$PROMPT" ]]; then
+    echo "Error: No prompt provided" >&2
+    exit 1
+fi
+
+resolve_grok_key
+API_KEY="${GROK_API_KEY:-}"
+if [[ -z "$API_KEY" ]]; then
+    echo "Error: XAI_API_KEY (or GROK_API_KEY) not set" >&2
+    exit 1
+fi
+
+# xAI API endpoint (OpenAI-compatible)
+ENDPOINT="https://api.x.ai/v1/chat/completions"
+
+# Model selection (override via GROK_MODEL env var)
+MODEL="${GROK_MODEL:-grok-4.20-reasoning}"
+
+# Token limit (override via COUNCIL_MAX_TOKENS env var). Reasoning models
+# (*-reasoning, grok-4*, grok-3-mini-*) need a higher cap since the
+# combined thinking + output share max_tokens.
+BASE_TOKENS="${COUNCIL_MAX_TOKENS:-2048}"
+bump_for_reasoning TOKENS "$MODEL" "$BASE_TOKENS" '*reasoning*' 'grok-4*' 'grok-3-mini-*'
+
+SYSTEM="${VERBOSITY_PREFIX:+$VERBOSITY_PREFIX }$BASE_SYSTEM_PROMPT"
+
+# Build request payload
+PAYLOAD=$(jq -n --arg prompt "$PROMPT" --arg model "$MODEL" --argjson tokens "$TOKENS" --arg system "$SYSTEM" '{
+    model: $model,
+    messages: [{
+        role: "system",
+        content: $system
+    }, {
+        role: "user",
+        content: $prompt
+    }],
+    temperature: 0.7,
+    max_tokens: $tokens
+}')
+
+# Make API call
+RESPONSE=$(curl_with_retry -s -X POST "$ENDPOINT" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${API_KEY}" \
+    -d "$PAYLOAD")
+
+# Extract text from response
+TEXT=$(echo "$RESPONSE" | jq -r '.choices[0].message.content // empty')
+
+if [[ -z "$TEXT" ]]; then
+    ERROR=$(echo "$RESPONSE" | jq -r '.error.message // "Unknown error"')
+    echo "Error from Grok: $ERROR" >&2
+    exit 1
+fi
+
+echo "$TEXT"
